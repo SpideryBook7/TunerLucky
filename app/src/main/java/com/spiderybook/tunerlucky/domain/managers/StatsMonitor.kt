@@ -16,6 +16,19 @@ class StatsMonitor(
     private val context: Context
 ) {
 
+    @Volatile
+    private var cachedGpuPath: String? = null
+
+    @Volatile
+    private var cachedThermalPath: String? = null
+
+    private val cpuDirs: List<File> by lazy {
+        File("/sys/devices/system/cpu")
+            .listFiles { file -> file.name.matches(Regex("cpu\\d+")) }
+            ?.toList()
+            .orEmpty()
+    }
+
     fun read(): StatsData =
         StatsData(
             cpuFreq = readCpuFreq(),
@@ -28,21 +41,43 @@ class StatsMonitor(
         )
 
     private fun readCpuFreq(): String {
-        val cpuRoot = File("/sys/devices/system/cpu")
-        val freqs = cpuRoot.listFiles { file -> file.name.matches(Regex("cpu\\d+")) }
-            ?.mapNotNull { File(it, "cpufreq/scaling_cur_freq").readLongOrNull() }
-            .orEmpty()
-        val maxKhz = freqs.maxOrNull() ?: return "N/A"
+        val freqs = cpuDirs.mapNotNull { File(it, "cpufreq/scaling_cur_freq").readLongOrNull() }
+        val maxKhz = freqs.maxOrNull() ?: readCpuFreqViaShizuku() ?: return "N/A"
         return "%.2f GHz".format(maxKhz / 1_000_000.0)
     }
 
+    private fun readCpuFreqViaShizuku(): Long? {
+        if (!ShizukuManager.isServiceConnected.value) return null
+        val out = ShizukuManager.runCommand("cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq")
+        return out.trim().toLongOrNull()
+    }
+
     private fun readGpuFreq(): String {
-        val paths = listOf(
+        val paths = listOfNotNull(cachedGpuPath) + listOf(
             "/sys/class/kgsl/kgsl-3d0/gpuclk",
             "/sys/class/kgsl/kgsl-3d0/cur_freq",
             "/sys/kernel/gpu/gpu_clock"
         )
-        val hz = paths.firstNotNullOfOrNull { File(it).readLongOrNull() } ?: return "N/A"
+        var hz: Long? = null
+        for (path in paths) {
+            val value = File(path).readLongOrNull()
+            if (value != null) {
+                cachedGpuPath = path
+                hz = value
+                break
+            }
+        }
+        if (hz == null && ShizukuManager.isServiceConnected.value) {
+            for (path in paths.distinct()) {
+                val out = ShizukuManager.runCommand("cat $path").trim().toLongOrNull()
+                if (out != null) {
+                    cachedGpuPath = path
+                    hz = out
+                    break
+                }
+            }
+        }
+        if (hz == null) return "N/A"
         val mhz = if (hz > 1_000_000) hz / 1_000_000 else hz / 1_000
         return "$mhz MHz"
     }
@@ -56,22 +91,37 @@ class StatsMonitor(
     }
 
     private fun readTemperature(): String {
+        val rawTemp = cachedThermalPath?.let { File(it).readLongOrNull() }
+            ?: findThermalTemp()
+            ?: return "N/A"
+
+        val celsius = if (rawTemp > 1000) rawTemp / 1000.0 else rawTemp.toDouble()
+        return "${celsius.roundToInt()} C"
+    }
+
+    private fun findThermalTemp(): Long? {
         val zones = File("/sys/class/thermal").listFiles { file ->
             file.name.startsWith("thermal_zone")
         }.orEmpty()
 
-        val temp = zones.firstNotNullOfOrNull { zone ->
+        for (zone in zones) {
             val type = File(zone, "type").readTextOrNull()?.lowercase().orEmpty()
-            val raw = File(zone, "temp").readLongOrNull()
+            val tempFile = File(zone, "temp")
+            val raw = tempFile.readLongOrNull()
             if (raw != null && (type.contains("cpu") || type.contains("soc") || type.contains("skin"))) {
-                raw
-            } else {
-                null
+                cachedThermalPath = tempFile.absolutePath
+                return raw
             }
-        } ?: zones.firstNotNullOfOrNull { File(it, "temp").readLongOrNull() }
-
-        val celsius = temp?.let { if (it > 1000) it / 1000.0 else it.toDouble() } ?: return "N/A"
-        return "${celsius.roundToInt()} C"
+        }
+        for (zone in zones) {
+            val tempFile = File(zone, "temp")
+            val raw = tempFile.readLongOrNull()
+            if (raw != null) {
+                cachedThermalPath = tempFile.absolutePath
+                return raw
+            }
+        }
+        return null
     }
 
     private fun readBattery(): String {
@@ -91,17 +141,53 @@ class StatsMonitor(
     }
 
     private fun readFps(): String {
+        if (!ShizukuManager.isServiceConnected.value) return "N/A"
         val output = ShizukuManager.runCommand("dumpsys SurfaceFlinger --latency")
-        if (output.startsWith("Service not connected") || output.startsWith("Error") || output.isBlank()) {
-            return "N/A"
+        return parseSurfaceFlingerFps(output)
+    }
+
+    companion object {
+        internal fun parseSurfaceFlingerFps(output: String): String {
+            if (output.startsWith("Service not connected") || output.startsWith("Error") || output.isBlank()) {
+                return "N/A"
+            }
+            val lines = output.lines().filter { it.isNotBlank() }
+            val refreshPeriod = lines.firstOrNull()?.trim()?.toLongOrNull() ?: return "N/A"
+            if (refreshPeriod <= 0) return "N/A"
+
+            val maxRefreshFps = (1_000_000_000.0 / refreshPeriod).roundToInt()
+
+            val presentTimestamps = lines.drop(1).mapNotNull { line ->
+                val parts = line.trim().split(Regex("\\s+"))
+                if (parts.size >= 3) {
+                    val actualPresent = parts[1].toLongOrNull()
+                    if (actualPresent != null && actualPresent > 0L && actualPresent != Long.MAX_VALUE) {
+                        actualPresent
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
+            }.sorted()
+
+            if (presentTimestamps.size < 2) {
+                return "$maxRefreshFps"
+            }
+
+            val lastTimestamp = presentTimestamps.last()
+            val windowStart = lastTimestamp - 1_000_000_000L
+            val framesInLastSecond = presentTimestamps.count { it >= windowStart }
+            val spanNs = lastTimestamp - presentTimestamps.first()
+
+            val calculatedFps = if (spanNs >= 1_000_000_000L) {
+                framesInLastSecond
+            } else {
+                ((presentTimestamps.size - 1) * 1_000_000_000.0 / spanNs).roundToInt()
+            }
+
+            return "${calculatedFps.coerceIn(1, maxRefreshFps)}"
         }
-        val lines = output.lines()
-        val refreshPeriod = lines.firstOrNull()?.trim()?.toLongOrNull()
-        if (refreshPeriod != null && refreshPeriod > 0) {
-            val fps = (1_000_000_000.0 / refreshPeriod).roundToInt()
-            return "$fps"
-        }
-        return "N/A"
     }
 
     private fun File.readLongOrNull(): Long? =

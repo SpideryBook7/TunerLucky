@@ -96,14 +96,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.spiderybook.tunerlucky.data.AppContainer
 import com.spiderybook.tunerlucky.data.GameInfo
-import com.spiderybook.tunerlucky.data.LibraryManager
+import com.spiderybook.tunerlucky.data.GameTuningConfig
 import com.spiderybook.tunerlucky.data.PerformanceProfile
 import com.spiderybook.tunerlucky.data.StatsData
 import com.spiderybook.tunerlucky.domain.managers.PerformanceManager
-import com.spiderybook.tunerlucky.domain.managers.StatsMonitor
+import com.spiderybook.tunerlucky.service.GameDetectionService
 import com.spiderybook.tunerlucky.service.OverlayService
 import com.spiderybook.tunerlucky.shizuku.ShizukuManager
+import com.spiderybook.tunerlucky.ui.components.MeizuIntroOverlay
 import com.spiderybook.tunerlucky.ui.theme.AccentBlue
 import com.spiderybook.tunerlucky.ui.theme.AccentPurple
 import com.spiderybook.tunerlucky.ui.theme.BackgroundBlack
@@ -117,8 +119,10 @@ import com.spiderybook.tunerlucky.ui.theme.SurfaceSecondary
 import com.spiderybook.tunerlucky.ui.theme.TextMuted
 import com.spiderybook.tunerlucky.ui.theme.TextPrimary
 import com.spiderybook.tunerlucky.ui.theme.TextSecondary
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.material3.Slider
@@ -141,12 +145,13 @@ private enum class Section(
 fun GameSpaceScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val libraryManager = remember { LibraryManager(context) }
-    val performanceManager = remember { PerformanceManager() }
-    val statsMonitor = remember { StatsMonitor(context) }
+    val libraryManager = remember { AppContainer.libraryManager(context) }
+    val performanceManager = remember { AppContainer.performanceManager }
+    val statsMonitor = remember { AppContainer.statsMonitor(context) }
 
     val packageNames by libraryManager.libraryApps.collectAsState(initial = emptyList())
     val profiles by libraryManager.gameProfiles.collectAsState(initial = emptyMap())
+    val tuningConfigs by libraryManager.gameTuningConfigs.collectAsState(initial = emptyMap())
     val favorites by libraryManager.favoriteApps.collectAsState(initial = emptySet())
     val lastPlayed by libraryManager.lastPlayed.collectAsState(initial = emptyMap())
     val fpsCounter by libraryManager.fpsCounter.collectAsState(initial = true)
@@ -166,6 +171,7 @@ fun GameSpaceScreen() {
     var selectedPackage by remember { mutableStateOf<String?>(null) }
     val filteredGames = games
     var showAddGame by remember { mutableStateOf(false) }
+    var showIntro by remember { mutableStateOf(true) }
     var stats by remember {
         mutableStateOf(
             StatsData(
@@ -183,7 +189,7 @@ fun GameSpaceScreen() {
 
     LaunchedEffect(Unit) {
         while (isActive) {
-            stats = statsMonitor.read()
+            stats = withContext(Dispatchers.IO) { statsMonitor.read() }
             delay(1000)
         }
     }
@@ -229,11 +235,14 @@ fun GameSpaceScreen() {
                                     libraryManager.markPlayed(game.packageName)
                                     libraryManager.addLog("${game.name} iniciado")
                                     performanceManager.applyProfile(game.profile)
+                                    tuningConfigs[game.packageName]?.let { tuning ->
+                                        performanceManager.applyGameTuning(game.packageName, tuning)
+                                    }
                                     libraryManager.addLog("Perfil ${game.profile.name} aplicado")
                                     if (ShizukuManager.isServiceConnected.value) {
                                         try {
-                                            ShizukuManager.runCommand("settings put global policy_control immersive.full=${game.packageName}")
-                                        } catch (e: Exception) {}
+                                            ShizukuManager.runCommandAsync("settings put global policy_control immersive.full=${game.packageName}")
+                                        } catch (_: Exception) {}
                                     }
                                 }
                                 context.packageManager.getLaunchIntentForPackage(game.packageName)?.let { intent ->
@@ -254,6 +263,11 @@ fun GameSpaceScreen() {
 
                         Section.Tuning -> TuningScreen(
                             games = filteredGames,
+                            tuningConfigs = tuningConfigs,
+                            performanceManager = performanceManager,
+                            onSaveTuning = { pkg, config ->
+                                scope.launch { libraryManager.setGameTuning(pkg, config) }
+                            },
                             log = { message -> scope.launch { libraryManager.addLog(message) } }
                         )
 
@@ -270,9 +284,19 @@ fun GameSpaceScreen() {
                             autoDetection = autoDetection,
                             autoOverlay = autoOverlay,
                             onFpsCounter = { scope.launch { libraryManager.setFpsCounter(it) } },
-                            onAutoDetection = { scope.launch { libraryManager.setAutoDetection(it) } },
+                            onAutoDetection = { enabled ->
+                                scope.launch { libraryManager.setAutoDetection(enabled) }
+                                val serviceIntent = Intent(context, GameDetectionService::class.java)
+                                if (enabled) {
+                                    context.startForegroundService(serviceIntent)
+                                } else {
+                                    context.stopService(serviceIntent)
+                                }
+                            },
                             onAutoOverlay = { scope.launch { libraryManager.setAutoOverlay(it) } },
-                            shizukuStatus = shizukuStatus(isReady, hasPermission, isConnected)
+                            performanceManager = performanceManager,
+                            shizukuStatus = shizukuStatus(isReady, hasPermission, isConnected),
+                            log = { message -> scope.launch { libraryManager.addLog(message) } }
                         )
                     }
                 } // Close Box
@@ -296,6 +320,11 @@ fun GameSpaceScreen() {
                 }
             )
         }
+
+        MeizuIntroOverlay(
+            visible = showIntro,
+            onFinished = { showIntro = false }
+        )
     }
 }
 
@@ -819,6 +848,9 @@ private fun AddGameCover() {
 @Composable
 private fun TuningScreen(
     games: List<GameInfo>,
+    tuningConfigs: Map<String, GameTuningConfig>,
+    performanceManager: PerformanceManager,
+    onSaveTuning: (String, GameTuningConfig) -> Unit,
     log: (String) -> Unit
 ) {
     if (games.isEmpty()) {
@@ -828,42 +860,35 @@ private fun TuningScreen(
         return
     }
 
+    val scope = rememberCoroutineScope()
     var selectedGameIndex by remember { mutableStateOf(0) }
     val selectedGame = games.getOrNull(selectedGameIndex) ?: games.first()
-
-    // Local states per game package name to persist settings while app is open
-    val cpuLevels = remember { mutableStateMapOf<String, Float>() }
-    val refreshRates = remember { mutableStateMapOf<String, Int>() }
-    val resolutionScales = remember { mutableStateMapOf<String, Float>() }
-    val blockNotifications = remember { mutableStateMapOf<String, Boolean>() }
-    val lockBrightness = remember { mutableStateMapOf<String, Boolean>() }
-    val touchBoost = remember { mutableStateMapOf<String, Boolean>() }
-    val antiMistouch = remember { mutableStateMapOf<String, Boolean>() }
-
-    // Defaults helper
     val gamePkg = selectedGame.packageName
-    val cpuVal = cpuLevels.getOrPut(gamePkg) { 1f }
-    val hzVal = refreshRates.getOrPut(gamePkg) { 120 }
-    val resVal = resolutionScales.getOrPut(gamePkg) { 1f }
-    val blockNotifVal = blockNotifications.getOrPut(gamePkg) { true }
-    val lockBrightVal = lockBrightness.getOrPut(gamePkg) { false }
-    val touchBoostVal = touchBoost.getOrPut(gamePkg) { true }
-    val antiMistVal = antiMistouch.getOrPut(gamePkg) { false }
+    val config = tuningConfigs[gamePkg] ?: GameTuningConfig()
+    var isCompiling by remember { mutableStateOf(false) }
+
+    val lastPlayedLabel = remember(selectedGame.lastPlayed) {
+        if (selectedGame.lastPlayed <= 0L) {
+            "Ninguna registrada"
+        } else {
+            java.text.SimpleDateFormat("dd/MM HH:mm", java.util.Locale.getDefault())
+                .format(java.util.Date(selectedGame.lastPlayed))
+        }
+    }
 
     Row(
         modifier = Modifier.fillMaxSize(),
         horizontalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Left Column: Game List + Stats
+        // Left Column: Game List + Real Stats + Quick Actions
         Column(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight(),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("Panel Tuner", color = TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text("Panel Tuner — Meizu Lucky 08 5G", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
 
-            // Game Selector row
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxWidth()
@@ -872,7 +897,7 @@ private fun TuningScreen(
                     val isSelected = index == selectedGameIndex
                     Card(
                         modifier = Modifier
-                            .size(72.dp)
+                            .size(68.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .border(
                                 2.dp,
@@ -883,13 +908,12 @@ private fun TuningScreen(
                         colors = CardDefaults.cardColors(containerColor = SurfaceCard)
                     ) {
                         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            AppIcon(packageName = game.packageName, modifier = Modifier.size(44.dp))
+                            AppIcon(packageName = game.packageName, modifier = Modifier.size(42.dp))
                         }
                     }
                 }
             }
 
-            // Game Stats card
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -902,24 +926,60 @@ private fun TuningScreen(
                         .fillMaxSize()
                         .padding(16.dp)
                         .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(selectedGame.name, color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    Text(selectedGame.packageName, color = TextSecondary, fontSize = 12.sp)
+                    Text(selectedGame.packageName, color = TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
 
                     Spacer(modifier = Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.08f)))
 
-                    // Stats items
                     StatRow("Estado", if (selectedGame.favorite) "Favorito" else "Normal", AccentBlue)
-                    StatRow("Perfil Inicial", selectedGame.profile.name, AccentPurple)
-                    StatRow("Tiempo Jugado", "${(10..30).random(Random(selectedGame.name.hashCode().toLong()))}h ${(10..59).random(Random(selectedGame.name.hashCode() + 1L))}m", TextPrimary)
-                    StatRow("Última Sesión", if (selectedGame.lastPlayed > 0) "Hace 2 horas" else "Ninguna registrada", TextSecondary)
-                    StatRow("FPS Promedio", "${(55..120).random(Random(selectedGame.name.hashCode() + 2L))} FPS", Color(0xFF57FF74))
+                    StatRow("Tipo", if (selectedGame.isEmulator) "Emulador / Consola" else "Juego Nativo", AccentPurple)
+                    StatRow("Perfil Base", selectedGame.profile.name, AccentPurple)
+                    StatRow("Última Sesión", lastPlayedLabel, TextSecondary)
+                    StatRow("Resolución GameMode", "${(config.resolutionScale * 100).toInt()}%", Color(0xFF57FF74))
+
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                performanceManager.applyGameTuning(gamePkg, config)
+                                log("[${selectedGame.name}] Tuning aplicado (${config.refreshRate}Hz, GameMode)")
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)
+                    ) {
+                        Text("Aplicar Tuning Ahora", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+
+                    Button(
+                        enabled = !isCompiling,
+                        onClick = {
+                            isCompiling = true
+                            scope.launch {
+                                performanceManager.compileGameArtSpeed(gamePkg)
+                                log("[${selectedGame.name}] Compilación ART Speed completada")
+                                isCompiling = false
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentPurple)
+                    ) {
+                        Text(
+                            if (isCompiling) "Compilando ART..." else "Optimizar ART Speed (Anti-Stutter)",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
         }
 
-        // Right Column: Hardware Tuning Sliders and Toggles
+        // Right Column: Hardware Tuning Sliders and Toggles (Persistent)
         Column(
             modifier = Modifier
                 .weight(1.2f)
@@ -928,22 +988,22 @@ private fun TuningScreen(
                 .background(SurfaceCard)
                 .padding(16.dp)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Text("Parámetros de Hardware", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            Text("Parámetros de Hardware (Guardado Auto)", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
 
-            // CPU Slider
+            // CPU / Game Mode Tier Slider
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("Límite CPU/GPU", color = TextSecondary, fontSize = 12.sp)
+                    Text("Modo CPU/GPU (Game Mode API)", color = TextSecondary, fontSize = 12.sp)
                     Text(
-                        when {
-                            cpuVal < 0.5f -> "Eco"
-                            cpuVal < 1.5f -> "Balanced"
-                            else -> "Turbo"
+                        when (config.cpuTier) {
+                            0 -> "Eco (Battery)"
+                            1 -> "Balanced (Standard)"
+                            else -> "Turbo (Performance)"
                         },
                         color = AccentBlue,
                         fontWeight = FontWeight.Bold,
@@ -951,17 +1011,17 @@ private fun TuningScreen(
                     )
                 }
                 Slider(
-                    value = cpuVal,
+                    value = config.cpuTier.toFloat(),
                     onValueChange = {
-                        cpuLevels[gamePkg] = it
+                        onSaveTuning(gamePkg, config.copy(cpuTier = it.toInt().coerceIn(0, 2)))
                     },
                     onValueChangeFinished = {
-                        val mode = when {
-                            cpuLevels[gamePkg]!! < 0.5f -> "Eco"
-                            cpuLevels[gamePkg]!! < 1.5f -> "Balanced"
+                        val mode = when (config.cpuTier) {
+                            0 -> "Eco"
+                            1 -> "Balanced"
                             else -> "Turbo"
                         }
-                        log("[${selectedGame.name}] Rendimiento CPU fijado en $mode")
+                        log("[${selectedGame.name}] Modo CPU/GameMode fijado en $mode")
                     },
                     valueRange = 0f..2f,
                     steps = 1,
@@ -974,17 +1034,17 @@ private fun TuningScreen(
 
             // Hz Toggle Row
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Tasa de Refresco Pantalla", color = TextSecondary, fontSize = 12.sp)
+                Text("Tasa de Refresco LTPO", color = TextSecondary, fontSize = 12.sp)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     listOf(60, 90, 120, 144).forEach { hz ->
-                        val active = hzVal == hz
+                        val active = config.refreshRate == hz
                         Button(
                             onClick = {
-                                refreshRates[gamePkg] = hz
-                                log("[${selectedGame.name}] Tasa de refresco ajustada a ${hz}Hz")
+                                onSaveTuning(gamePkg, config.copy(refreshRate = hz))
+                                log("[${selectedGame.name}] Tasa de refresco fijada en ${hz}Hz")
                             },
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(10.dp),
@@ -994,35 +1054,35 @@ private fun TuningScreen(
                                 contentColor = TextPrimary
                             )
                         ) {
-                            Text("${hz}Hz", fontSize = 10.sp)
+                            Text("${hz}Hz", fontSize = 10.sp, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal)
                         }
                     }
                 }
             }
 
-            // Resolution Scaling Slider
+            // Resolution Downscale Slider (Android 12+ Game Mode)
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("Escala de Resolución", color = TextSecondary, fontSize = 12.sp)
+                    Text("Escala de Resolución (Downscale)", color = TextSecondary, fontSize = 12.sp)
                     Text(
-                        String.format("%.2fx", resVal),
+                        String.format(java.util.Locale.US, "%.2fx", config.resolutionScale),
                         color = AccentPurple,
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.sp
                     )
                 }
                 Slider(
-                    value = resVal,
+                    value = config.resolutionScale,
                     onValueChange = {
-                        resolutionScales[gamePkg] = it
+                        onSaveTuning(gamePkg, config.copy(resolutionScale = it))
                     },
                     onValueChangeFinished = {
-                        log(String.format("[${selectedGame.name}] Escala resolución ajustada a %.2fx", resolutionScales[gamePkg]))
+                        log(String.format(java.util.Locale.US, "[${selectedGame.name}] Escala resolución -> %.2fx", config.resolutionScale))
                     },
-                    valueRange = 0.75f..1.25f,
+                    valueRange = 0.75f..1.0f,
                     colors = SliderDefaults.colors(
                         activeTrackColor = AccentPurple,
                         thumbColor = AccentPurple
@@ -1032,23 +1092,23 @@ private fun TuningScreen(
 
             Spacer(modifier = Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.08f)))
 
-            Text("Asistentes de Juego", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            Text("Asistentes y Optimizaciones Adreno 710", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
 
-            TuningSwitch("Bloquear Notificaciones", blockNotifVal) {
-                blockNotifications[gamePkg] = it
-                log("[${selectedGame.name}] Bloquear Notificaciones -> ${if(it) "ON" else "OFF"}")
+            TuningSwitch("Bloquear Notificaciones (DND + Heads-Up)", config.blockNotifications) {
+                onSaveTuning(gamePkg, config.copy(blockNotifications = it))
+                log("[${selectedGame.name}] Bloquear Notificaciones -> ${if (it) "ON" else "OFF"}")
             }
-            TuningSwitch("Bloquear Brillo de Pantalla", lockBrightVal) {
-                lockBrightness[gamePkg] = it
-                log("[${selectedGame.name}] Bloquear Brillo -> ${if(it) "ON" else "OFF"}")
+            TuningSwitch("Bloquear Brillo Automático", config.lockBrightness) {
+                onSaveTuning(gamePkg, config.copy(lockBrightness = it))
+                log("[${selectedGame.name}] Bloquear Brillo -> ${if (it) "ON" else "OFF"}")
             }
-            TuningSwitch("Potenciador Táctil (Flyme OS)", touchBoostVal) {
-                touchBoost[gamePkg] = it
-                log("[${selectedGame.name}] Potenciador Táctil -> ${if(it) "ON" else "OFF"}")
+            TuningSwitch("Animaciones Cero Latencia (0.5x)", config.zeroLatencyAnimations) {
+                onSaveTuning(gamePkg, config.copy(zeroLatencyAnimations = it))
+                log("[${selectedGame.name}] Animaciones 0.5x -> ${if (it) "ON" else "OFF"}")
             }
-            TuningSwitch("Anti-Toques Accidentales", antiMistVal) {
-                antiMistouch[gamePkg] = it
-                log("[${selectedGame.name}] Anti-Toques -> ${if(it) "ON" else "OFF"}")
+            TuningSwitch("Forzar Game Driver (Adreno 710)", config.gameDriverOptIn) {
+                onSaveTuning(gamePkg, config.copy(gameDriverOptIn = it))
+                log("[${selectedGame.name}] Game Driver Opt-In -> ${if (it) "ON" else "OFF"}")
             }
         }
     }
@@ -1093,6 +1153,7 @@ private fun DashboardScreen(
     logs: List<String>,
     log: (String) -> Unit
 ) {
+    val scope = rememberCoroutineScope()
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1131,8 +1192,10 @@ private fun DashboardScreen(
             PerformanceProfile.entries.forEach { profile ->
                 Button(
                     onClick = {
-                        performanceManager.applyProfile(profile)
-                        log("Perfil ${profile.name} aplicado manualmente")
+                        scope.launch {
+                            performanceManager.applyProfile(profile)
+                            log("Perfil ${profile.name} aplicado manualmente")
+                        }
                     },
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(14.dp),
@@ -1149,16 +1212,22 @@ private fun DashboardScreen(
         // Section 3: Quick Tuning Actions
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             QuickAction("BOOST", Icons.Default.Speed, Modifier.weight(1f)) {
-                performanceManager.enableBoost()
-                log("Boost activado")
+                scope.launch {
+                    performanceManager.enableBoost()
+                    log("Boost activado")
+                }
             }
             QuickAction("144HZ", Icons.Default.BatteryChargingFull, Modifier.weight(1f)) {
-                performanceManager.set144Hz()
-                log("144Hz aplicado")
+                scope.launch {
+                    performanceManager.set144Hz()
+                    log("144Hz aplicado")
+                }
             }
             QuickAction("RAM", Icons.Default.Tune, Modifier.weight(1f)) {
-                performanceManager.clearRam()
-                log("RAM cleanup ejecutado")
+                scope.launch {
+                    performanceManager.clearRam()
+                    log("RAM cleanup ejecutado")
+                }
             }
         }
 
@@ -1229,9 +1298,33 @@ private fun SettingsScreen(
     onFpsCounter: (Boolean) -> Unit,
     onAutoDetection: (Boolean) -> Unit,
     onAutoOverlay: (Boolean) -> Unit,
-    shizukuStatus: String
+    performanceManager: PerformanceManager,
+    shizukuStatus: String,
+    log: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var isPowerAssistantActive by remember { mutableStateOf(false) }
+
+    LaunchedEffect(shizukuStatus) {
+        if (shizukuStatus == "Connected") {
+            isPowerAssistantActive = performanceManager.isPowerButtonAssistantActive()
+        }
+    }
+
+    val hasUsageStats = remember {
+        runCatching {
+            val appOps = context.getSystemService(android.content.Context.APP_OPS_SERVICE) as android.app.AppOpsManager
+            @Suppress("DEPRECATION")
+            val mode = appOps.checkOpNoThrow(
+                android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+                android.os.Process.myUid(),
+                context.packageName
+            )
+            mode == android.app.AppOpsManager.MODE_ALLOWED
+        }.getOrDefault(false)
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1239,120 +1332,149 @@ private fun SettingsScreen(
             .padding(bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        Text("Ajustes", color = TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-        SettingsRow("FPS Counter Overlay", fpsCounter, onFpsCounter)
-        SettingsRow("Detección Automática de Juegos", autoDetection, onAutoDetection)
-        SettingsRow("Overlay Automático al Iniciar", autoOverlay, onAutoOverlay)
+        Text("Ajustes — Meizu Lucky 08 5G", color = TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
 
-        // Permission shortcuts
-        Text("Centro de Permisos y Conectividad", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-        
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        // Power / AI Button Replacement Card (Replace Gemini with LuckyTuner)
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, AccentBlue.copy(alpha = 0.45f), RoundedCornerShape(18.dp)),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = SurfaceCard)
         ) {
-            val hasOverlay = android.provider.Settings.canDrawOverlays(context)
-            
-            // Overlay Permission Card
-            Card(
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = SurfaceCard)
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text("Superposición (Overlay)", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(if (hasOverlay) Color(0xFF57FF74) else Color(0xFFFF4F4F))
-                        )
-                        Text(
-                            text = if (hasOverlay) "Concedido" else "No Concedido",
-                            color = if (hasOverlay) Color(0xFF57FF74) else TextSecondary,
-                            fontSize = 12.sp
-                        )
-                    }
-                    Text("Requerido para mostrar el panel flotante de estadísticas y control sobre los juegos.", color = TextMuted, fontSize = 10.sp)
-                    if (!hasOverlay) {
-                        Button(
-                            onClick = {
-                                try {
-                                    val intent = Intent(
-                                        android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                        android.net.Uri.parse("package:${context.packageName}")
-                                    )
-                                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    context.startActivity(intent)
-                                } catch (e: Exception) {}
-                            },
-                            shape = RoundedCornerShape(8.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            modifier = Modifier.height(28.dp)
-                        ) {
-                            Text("Conceder", fontSize = 10.sp)
-                        }
-                    }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(if (isPowerAssistantActive) Color(0xFF57FF74) else AccentPurple)
+                    )
+                    Text(
+                        text = "Botón Lateral / AI (Mantener Apagado)",
+                        color = TextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
-            }
-
-            // Shizuku Service Card
-            val isShizukuConnected = shizukuStatus == "Connected"
-            Card(
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = SurfaceCard)
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text("Servicio Shizuku", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(if (isShizukuConnected) Color(0xFF57FF74) else Color(0xFFFF9F0A))
+                Text(
+                    text = if (isPowerAssistantActive) {
+                        "Activo: Mantener presionado el botón de encendido abre LuckyTuner Game Space."
+                    } else {
+                        "Inactivo: Actualmente abre Gemini / Asistente de Google. Actívalo para lanzar LuckyTuner al instante."
+                    },
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                val nextState = !isPowerAssistantActive
+                                performanceManager.setPowerButtonAssistant(nextState)
+                                isPowerAssistantActive = performanceManager.isPowerButtonAssistantActive()
+                                log(
+                                    if (nextState) "Botón Power/AI asignado a LuckyTuner"
+                                    else "Botón Power/AI restaurado a Gemini"
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (isPowerAssistantActive) Color(0xFF8B1E2E) else AccentBlue
                         )
+                    ) {
                         Text(
-                            text = shizukuStatus,
-                            color = if (isShizukuConnected) Color(0xFF57FF74) else TextSecondary,
-                            fontSize = 12.sp
+                            if (isPowerAssistantActive) "Restaurar a Gemini" else "Usar LuckyTuner (Shizuku)",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
                         )
                     }
-                    Text("Permite automatizar pantalla completa e inyectar perfiles de frecuencia de refresco (Hz).", color = TextMuted, fontSize = 10.sp)
-                    if (!isShizukuConnected) {
-                        Button(
-                            onClick = {
-                                ShizukuManager.checkPermission()
-                            },
-                            shape = RoundedCornerShape(8.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentPurple),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            modifier = Modifier.height(28.dp)
-                        ) {
-                            Text("Vincular / Probar", fontSize = 10.sp)
-                        }
+                    Button(
+                        onClick = {
+                            try {
+                                val intent = Intent(android.provider.Settings.ACTION_VOICE_INPUT_SETTINGS).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(intent)
+                            } catch (_: Exception) {}
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = SurfacePrimary)
+                    ) {
+                        Text("Selector de Sistema", fontSize = 11.sp)
                     }
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
+        SettingsRow("FPS Counter Overlay (HUD)", fpsCounter, onFpsCounter)
+        SettingsRow("Detección Automática de Juegos", autoDetection, onAutoDetection)
+        SettingsRow("Overlay Automático al Iniciar", autoOverlay, onAutoOverlay)
 
-        Text("Permisos Especiales (Flyme OS)", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        // Permission shortcuts (3-column grid: Overlay, Usage Stats, Shizuku)
+        Text("Centro de Permisos y Conectividad", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            val hasOverlay = android.provider.Settings.canDrawOverlays(context)
+            val isShizukuConnected = shizukuStatus == "Connected"
+
+            PermissionCard(
+                modifier = Modifier.weight(1f),
+                title = "Superposición",
+                status = if (hasOverlay) "Concedido" else "Requerido",
+                isOk = hasOverlay,
+                description = "Permite mostrar el HUD y menú lateral sobre juegos.",
+                buttonLabel = if (!hasOverlay) "Conceder" else null,
+                buttonColor = AccentBlue,
+                onAction = {
+                    try {
+                        val intent = Intent(
+                            android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            android.net.Uri.parse("package:${context.packageName}")
+                        ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                        context.startActivity(intent)
+                    } catch (_: Exception) {}
+                }
+            )
+
+            PermissionCard(
+                modifier = Modifier.weight(1f),
+                title = "Acceso de Uso",
+                status = if (hasUsageStats) "Concedido" else "Requerido",
+                isOk = hasUsageStats,
+                description = "Necesario para detectar juegos automáticamente en primer plano.",
+                buttonLabel = if (!hasUsageStats) "Conceder" else null,
+                buttonColor = AccentBlue,
+                onAction = {
+                    try {
+                        val intent = Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(intent)
+                    } catch (_: Exception) {}
+                }
+            )
+
+            PermissionCard(
+                modifier = Modifier.weight(1f),
+                title = "Motor Shizuku",
+                status = shizukuStatus,
+                isOk = isShizukuConnected,
+                description = "Inyecta 144Hz, GameMode API, ART Speed y Botón AI.",
+                buttonLabel = if (!isShizukuConnected) "Vincular" else null,
+                buttonColor = AccentPurple,
+                onAction = { ShizukuManager.checkPermission() }
+            )
+        }
+
+        Text("Permisos Especiales (Flyme AIOS)", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
@@ -1363,13 +1485,13 @@ private fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "Inicio en Segundo Plano",
+                    text = "Inicio en Segundo Plano y Optimización de Batería",
                     color = TextPrimary,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Permite abrir tus juegos directamente y sin confirmación desde el launcher. Asegúrate de habilitar 'Inicio en segundo plano' o 'Iniciar otras aplicaciones' en los ajustes de Flyme OS.",
+                    text = "Permite abrir tus juegos y el Game Space con el botón lateral sin restricciones. Habilita 'Inicio en segundo plano' y 'Sin restricciones' en Flyme OS.",
                     color = TextSecondary,
                     fontSize = 11.sp
                 )
@@ -1381,9 +1503,7 @@ private fun SettingsScreen(
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
                             context.startActivity(intent)
-                        } catch (e: Exception) {
-                            // fallback
-                        }
+                        } catch (_: Exception) {}
                     },
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)
@@ -1392,8 +1512,6 @@ private fun SettingsScreen(
                 }
             }
         }
-
-        Spacer(modifier = Modifier.height(6.dp))
 
         Text("Acerca de", color = TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         Card(
@@ -1405,10 +1523,63 @@ private fun SettingsScreen(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Lucky Tuner Game Space", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                Text("Dispositivo: Meizu Lucky 08", color = TextSecondary, fontSize = 14.sp)
-                Text("Versión: v1.0", color = TextSecondary, fontSize = 14.sp)
-                Text("Características: Biblioteca de juegos, perfiles de rendimiento, monitor de recursos en tiempo real y soporte Shizuku.", color = TextSecondary, fontSize = 12.sp)
+                Text("Lucky Tuner X — Game Space", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Text("Dispositivo Objetivo: Meizu Lucky 08 5G (SD 7s Gen 2 • Adreno 710 • 144Hz)", color = AccentBlue, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text("Versión: v2.0 (Shizuku + GameMode API + Botón AI)", color = TextSecondary, fontSize = 13.sp)
+                Text("Incluye: Intro estilo RedMagic, reemplazo de Gemini en botón de apagado, Quick Settings Tile, GameMode API (downscale & performance), compilación ART Speed y HUD en tiempo real.", color = TextSecondary, fontSize = 12.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PermissionCard(
+    modifier: Modifier = Modifier,
+    title: String,
+    status: String,
+    isOk: Boolean,
+    description: String,
+    buttonLabel: String?,
+    buttonColor: Color,
+    onAction: () -> Unit
+) {
+    Card(
+        modifier = modifier,
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = SurfaceCard)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(title, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(if (isOk) Color(0xFF57FF74) else Color(0xFFFF9F0A))
+                )
+                Text(
+                    text = status,
+                    color = if (isOk) Color(0xFF57FF74) else TextSecondary,
+                    fontSize = 12.sp
+                )
+            }
+            Text(description, color = TextMuted, fontSize = 10.sp)
+            if (buttonLabel != null) {
+                Button(
+                    onClick = onAction,
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = buttonColor),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(28.dp)
+                ) {
+                    Text(buttonLabel, fontSize = 10.sp)
+                }
             }
         }
     }
@@ -1505,10 +1676,12 @@ private fun AddGameScreen(
     var apps by remember { mutableStateOf<List<ApplicationInfo>>(emptyList()) }
 
     LaunchedEffect(Unit) {
-        apps = context.packageManager
-            .getInstalledApplications(PackageManager.GET_META_DATA)
-            .filter { context.packageManager.getLaunchIntentForPackage(it.packageName) != null }
-            .sortedBy { context.packageManager.getApplicationLabel(it).toString() }
+        apps = withContext(Dispatchers.IO) {
+            val pm = context.packageManager
+            pm.getInstalledApplications(PackageManager.GET_META_DATA)
+                .filter { pm.getLaunchIntentForPackage(it.packageName) != null }
+                .sortedBy { pm.getApplicationLabel(it).toString() }
+        }
     }
 
     val filtered = remember(apps, query, libraryPackages) {

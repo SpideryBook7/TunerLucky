@@ -26,13 +26,15 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.spiderybook.tunerlucky.data.AppContainer
 import com.spiderybook.tunerlucky.domain.managers.StatsMonitor
 import com.spiderybook.tunerlucky.ui.HudOverlay
 import com.spiderybook.tunerlucky.ui.OverlayMenu
 import com.spiderybook.tunerlucky.ui.state.OverlayState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -58,12 +60,14 @@ class OverlayService :
 
     // Game package tracker
     private var gamePackage: String? = null
+    @Volatile
+    private var isSidebarExpanded: Boolean = false
 
     private val lifecycleRegistry = LifecycleRegistry(this)
     private val viewModelStoreInternal = ViewModelStore()
     private val savedStateController = SavedStateRegistryController.create(this)
     
-    private val serviceScope = CoroutineScope(Dispatchers.Default + Job())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val statsFlow = MutableStateFlow(com.spiderybook.tunerlucky.data.StatsData(
         cpuFreq = "N/A", gpuFreq = "N/A", ramUsed = "N/A",
         temperature = "N/A", battery = "N/A", fps = "N/A"
@@ -88,18 +92,20 @@ class OverlayService :
         startForeground(NOTIFICATION_ID, createNotification())
         
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        statsMonitor = StatsMonitor(this)
+        statsMonitor = AppContainer.statsMonitor(this)
         
-        // Start stats polling centrally
+        // Start stats polling only when HUD or sidebar is visible
         serviceScope.launch {
             while (isActive) {
-                statsFlow.value = statsMonitor.read()
+                if (OverlayState.hudConfig.value.isEnabled || isSidebarExpanded) {
+                    statsFlow.value = statsMonitor.read()
+                }
                 delay(1000)
             }
         }
 
         // Initialize HUD config from persistent storage
-        val libraryManager = com.spiderybook.tunerlucky.data.LibraryManager(this)
+        val libraryManager = AppContainer.libraryManager(this)
         serviceScope.launch {
             libraryManager.fpsCounter.collect { enabled ->
                 android.util.Log.d("OverlayService", "fpsCounter collected from DB: $enabled")
@@ -115,37 +121,18 @@ class OverlayService :
                 try {
                     val focus = com.spiderybook.tunerlucky.shizuku.ShizukuManager.runCommand("dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'")
                     if (focus.isNotBlank() && !focus.startsWith("Service not connected")) {
-                        // Check if focused application shifted away
-                        val isGameFocused = gamePackage?.let { focus.contains(it) } ?: false
-                        val isLauncherFocused = focus.contains("com.spiderybook.tunerlucky")
-                        val isSystemOrImeFocused = focus.contains("systemui", ignoreCase = true) ||
-                                focus.contains("inputmethod", ignoreCase = true) ||
-                                focus.contains("permissioncontroller", ignoreCase = true) ||
-                                focus.contains("android", ignoreCase = true)
-                        val isGeneralLauncherFocused = focus.contains("launcher", ignoreCase = true) || focus.contains("nexuslauncher", ignoreCase = true)
-                        
-                        if (!isGameFocused && !isLauncherFocused && !isSystemOrImeFocused && !isGeneralLauncherFocused) {
+                        if (!isFocusAllowed(focus)) {
                             // Wait to ensure it's not a transient state (like opening a notification panel)
                             delay(2000)
                             val checkAgain = com.spiderybook.tunerlucky.shizuku.ShizukuManager.runCommand("dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'")
-                            val isGameFocusedAgain = gamePackage?.let { checkAgain.contains(it) } ?: false
-                            val isLauncherFocusedAgain = checkAgain.contains("com.spiderybook.tunerlucky")
-                            val isSystemOrImeFocusedAgain = checkAgain.contains("systemui", ignoreCase = true) ||
-                                    checkAgain.contains("inputmethod", ignoreCase = true) ||
-                                    checkAgain.contains("permissioncontroller", ignoreCase = true) ||
-                                    checkAgain.contains("android", ignoreCase = true)
-                            val isGeneralLauncherFocusedAgain = checkAgain.contains("launcher", ignoreCase = true) || checkAgain.contains("nexuslauncher", ignoreCase = true)
-                            
-                            if (!isGameFocusedAgain && !isLauncherFocusedAgain && !isSystemOrImeFocusedAgain && !isGeneralLauncherFocusedAgain) {
-                                try {
-                                    com.spiderybook.tunerlucky.shizuku.ShizukuManager.runCommand("settings put global policy_control null")
-                                } catch (_: Exception) {}
+                            if (checkAgain.isNotBlank() && !isFocusAllowed(checkAgain)) {
+                                com.spiderybook.tunerlucky.shizuku.ShizukuManager.runCommand("settings put global policy_control null")
                                 stopSelf()
                                 break
                             }
                         }
                     }
-                } catch (e: Exception) {}
+                } catch (_: Exception) {}
                 delay(3000)
             }
         }
@@ -261,7 +248,20 @@ class OverlayService :
         }
     }
 
+    private fun isFocusAllowed(focus: String): Boolean {
+        val isGameFocused = gamePackage?.let { focus.contains(it) } ?: false
+        val isLauncherFocused = focus.contains("com.spiderybook.tunerlucky")
+        val isSystemOrImeFocused = focus.contains("systemui", ignoreCase = true) ||
+                focus.contains("inputmethod", ignoreCase = true) ||
+                focus.contains("permissioncontroller", ignoreCase = true) ||
+                focus.contains("android", ignoreCase = true)
+        val isGeneralLauncherFocused = focus.contains("launcher", ignoreCase = true) ||
+                focus.contains("nexuslauncher", ignoreCase = true)
+        return isGameFocused || isLauncherFocused || isSystemOrImeFocused || isGeneralLauncherFocused
+    }
+
     private fun updateSidebarSize(isExpanded: Boolean) {
+        isSidebarExpanded = isExpanded
         if (sidebarParams == null || sidebarView == null) return
         if (isExpanded) {
             sidebarParams?.width = WindowManager.LayoutParams.MATCH_PARENT
@@ -296,6 +296,7 @@ class OverlayService :
     }
 
     override fun onDestroy() {
+        serviceScope.cancel()
         sidebarView?.let {
             try { windowManager.removeView(it) } catch (_: Exception) {}
         }
@@ -304,9 +305,15 @@ class OverlayService :
             isHudAdded = false
         }
         
-        try {
-            com.spiderybook.tunerlucky.shizuku.ShizukuManager.runCommand("settings put global policy_control null")
-        } catch (_: Exception) {}
+        Thread {
+            try {
+                com.spiderybook.tunerlucky.shizuku.ShizukuManager.runCommand("settings put global policy_control null")
+                com.spiderybook.tunerlucky.shizuku.ShizukuManager.runCommand("settings put global heads_up_notifications_enabled 1")
+                com.spiderybook.tunerlucky.shizuku.ShizukuManager.runCommand("settings put global window_animation_scale 1.0")
+                com.spiderybook.tunerlucky.shizuku.ShizukuManager.runCommand("settings put global transition_animation_scale 1.0")
+                com.spiderybook.tunerlucky.shizuku.ShizukuManager.runCommand("settings put global animator_duration_scale 1.0")
+            } catch (_: Exception) {}
+        }.start()
 
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)

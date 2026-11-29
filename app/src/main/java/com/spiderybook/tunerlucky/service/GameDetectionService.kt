@@ -10,22 +10,23 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
-import com.spiderybook.tunerlucky.data.LibraryManager
+import com.spiderybook.tunerlucky.data.AppContainer
 import com.spiderybook.tunerlucky.data.PerformanceProfile
-import com.spiderybook.tunerlucky.domain.managers.PerformanceManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class GameDetectionService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val performanceManager = PerformanceManager()
+    private val performanceManager = AppContainer.performanceManager
     private var lastPackage: String? = null
 
     override fun onCreate() {
@@ -36,21 +37,44 @@ class GameDetectionService : Service() {
     }
 
     private fun monitorForegroundApp() {
-        val libraryManager = LibraryManager(this)
+        val libraryManager = AppContainer.libraryManager(this)
+        val libraryFlow = libraryManager.libraryApps
+            .map { it.toSet() }
+            .stateIn(scope, SharingStarted.Eagerly, emptySet())
+        val profilesFlow = libraryManager.gameProfiles
+            .stateIn(scope, SharingStarted.Eagerly, emptyMap())
+        val tuningFlow = libraryManager.gameTuningConfigs
+            .stateIn(scope, SharingStarted.Eagerly, emptyMap())
+        val autoOverlayFlow = libraryManager.autoOverlay
+            .stateIn(scope, SharingStarted.Eagerly, true)
+
         scope.launch {
             while (isActive) {
                 val foregroundPackage = currentForegroundPackage()
-                val library = libraryManager.libraryApps.first().toSet()
-                if (foregroundPackage != null && foregroundPackage != lastPackage && foregroundPackage in library) {
-                    val profiles = libraryManager.gameProfiles.first()
-                    val profile = profiles[foregroundPackage] ?: PerformanceProfile.BALANCED
-                    performanceManager.applyProfile(profile)
-                    libraryManager.markPlayed(foregroundPackage)
-                    libraryManager.addLog("$foregroundPackage detectado en foreground")
-                    startForegroundService(Intent(this@GameDetectionService, OverlayService::class.java))
-                    lastPackage = foregroundPackage
+                val library = libraryFlow.value
+                if (foregroundPackage != null) {
+                    if (foregroundPackage in library) {
+                        if (foregroundPackage != lastPackage) {
+                            val profile = profilesFlow.value[foregroundPackage] ?: PerformanceProfile.BALANCED
+                            performanceManager.applyProfile(profile)
+                            tuningFlow.value[foregroundPackage]?.let { tuning ->
+                                performanceManager.applyGameTuning(foregroundPackage, tuning)
+                            }
+                            libraryManager.markPlayed(foregroundPackage)
+                            libraryManager.addLog("$foregroundPackage detectado en foreground")
+                            if (autoOverlayFlow.value) {
+                                val intent = Intent(this@GameDetectionService, OverlayService::class.java).apply {
+                                    putExtra("game_package", foregroundPackage)
+                                }
+                                startForegroundService(intent)
+                            }
+                            lastPackage = foregroundPackage
+                        }
+                    } else if (foregroundPackage != packageName && !foregroundPackage.contains("systemui")) {
+                        lastPackage = null
+                    }
                 }
-                delay(1000)
+                delay(1500)
             }
         }
     }

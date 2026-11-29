@@ -6,8 +6,10 @@ import android.content.ServiceConnection
 import android.os.IBinder
 import com.spiderybook.tunerlucky.IShellService
 import rikka.shizuku.Shizuku
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.withContext
 
 object ShizukuManager {
     
@@ -20,6 +22,14 @@ object ShizukuManager {
     private var shellService: IShellService? = null
     private val _isServiceConnected = MutableStateFlow(false)
     val isServiceConnected: StateFlow<Boolean> = _isServiceConnected
+
+    private val userServiceArgs by lazy {
+        Shizuku.UserServiceArgs(ComponentName("com.spiderybook.tunerlucky", ShellService::class.java.name))
+            .daemon(false)
+            .processNameSuffix("shell")
+            .debuggable(false)
+            .version(1)
+    }
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -41,11 +51,17 @@ object ShizukuManager {
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
         _isReady.value = false
         _hasPermission.value = false
+        shellService = null
+        _isServiceConnected.value = false
     }
 
     private val requestPermissionResultListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
         if (requestCode == 1) {
-            _hasPermission.value = grantResult == PackageManager.PERMISSION_GRANTED
+            val granted = grantResult == PackageManager.PERMISSION_GRANTED
+            _hasPermission.value = granted
+            if (granted) {
+                bindService()
+            }
         }
     }
 
@@ -62,22 +78,23 @@ object ShizukuManager {
 
     private fun bindService() {
         if (_isServiceConnected.value) return
-        
-        val args = Shizuku.UserServiceArgs(ComponentName("com.spiderybook.tunerlucky", ShellService::class.java.name))
-            .daemon(false)
-            .processNameSuffix("shell")
-            .debuggable(true)
-            .version(1)
-        
         try {
-            Shizuku.bindUserService(args, serviceConnection)
+            Shizuku.bindUserService(userServiceArgs, serviceConnection)
         } catch (e: Exception) {
             e.printStackTrace()
         }
     }
 
     fun runCommand(command: String): String {
-        return shellService?.runCommand(command) ?: "Service not connected"
+        return try {
+            shellService?.runCommand(command) ?: "Service not connected"
+        } catch (e: Exception) {
+            "Error: ${e.message}"
+        }
+    }
+
+    suspend fun runCommandAsync(command: String): String = withContext(Dispatchers.IO) {
+        runCommand(command)
     }
 
     fun destroy() {
@@ -85,7 +102,14 @@ object ShizukuManager {
         Shizuku.removeBinderDeadListener(binderDeadListener)
         Shizuku.removeRequestPermissionResultListener(requestPermissionResultListener)
         if (_isServiceConnected.value) {
-            // unbind
+            try {
+                Shizuku.unbindUserService(userServiceArgs, serviceConnection, true)
+            } catch (e: Exception) {
+                e.printStackTrace()
+            } finally {
+                shellService = null
+                _isServiceConnected.value = false
+            }
         }
     }
 

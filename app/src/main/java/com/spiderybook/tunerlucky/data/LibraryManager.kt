@@ -1,216 +1,218 @@
 package com.spiderybook.tunerlucky.data
 
 import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
+
+val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
 
 class LibraryManager(
-    private val context: Context
+    context: Context
 ) {
+    private val appContext = context.applicationContext
 
     companion object {
+        private val LIBRARY_APPS = stringPreferencesKey("library_apps")
+        private val FAVORITES = stringPreferencesKey("favorite_apps")
+        private val GAME_PROFILES = stringPreferencesKey("game_profiles")
+        private val GAME_TUNING = stringPreferencesKey("game_tuning")
+        private val LAST_PLAYED = stringPreferencesKey("last_played")
+        private val LOGS = stringPreferencesKey("logs")
 
-        private val LIBRARY_APPS =
-            stringPreferencesKey("library_apps")
+        val FPS_COUNTER = booleanPreferencesKey("fps_counter")
+        val AUTO_DETECTION = booleanPreferencesKey("auto_detection")
+        val AUTO_OVERLAY = booleanPreferencesKey("auto_overlay")
 
-        private val FAVORITES =
-            stringPreferencesKey("favorite_apps")
+        internal fun decodeList(raw: String?): List<String> {
+            if (raw.isNullOrBlank()) return emptyList()
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("[")) {
+                return runCatching {
+                    val array = JSONArray(trimmed)
+                    List(array.length()) { index -> array.optString(index) }
+                        .filter { it.isNotBlank() }
+                }.getOrDefault(emptyList())
+            }
+            return trimmed.split("|").filter { it.isNotBlank() }
+        }
 
-        private val GAME_PROFILES =
-            stringPreferencesKey("game_profiles")
+        internal fun encodeList(items: Collection<String>): String {
+            val array = JSONArray()
+            items.filter { it.isNotBlank() }.forEach { array.put(it) }
+            return array.toString()
+        }
 
-        private val LAST_PLAYED =
-            stringPreferencesKey("last_played")
+        internal fun decodeMap(raw: String?): Map<String, String> {
+            if (raw.isNullOrBlank()) return emptyMap()
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("{")) {
+                return runCatching {
+                    val obj = JSONObject(trimmed)
+                    buildMap {
+                        val keys = obj.keys()
+                        while (keys.hasNext()) {
+                            val key = keys.next()
+                            put(key, obj.optString(key))
+                        }
+                    }
+                }.getOrDefault(emptyMap())
+            }
+            return decodeList(trimmed).mapNotNull { item ->
+                val separator = item.indexOf("=")
+                if (separator <= 0) null
+                else item.substring(0, separator) to item.substring(separator + 1)
+            }.toMap()
+        }
 
-        private val LOGS =
-            stringPreferencesKey("logs")
-
-        val FPS_COUNTER =
-            booleanPreferencesKey("fps_counter")
-
-        val AUTO_DETECTION =
-            booleanPreferencesKey("auto_detection")
-
-        val AUTO_OVERLAY =
-            booleanPreferencesKey("auto_overlay")
+        internal fun encodeMap(map: Map<String, String>): String {
+            val obj = JSONObject()
+            map.forEach { (k, v) -> obj.put(k, v) }
+            return obj.toString()
+        }
     }
 
     val libraryApps: Flow<List<String>>
-        get() = context.dataStore.data.map { preferences ->
-
-            val value =
-                preferences[LIBRARY_APPS] ?: ""
-
-            if (value.isBlank()) {
-                emptyList()
-            } else {
-                value.split("|")
-            }
+        get() = appContext.dataStore.data.map { preferences ->
+            decodeList(preferences[LIBRARY_APPS])
         }
 
     val favoriteApps: Flow<Set<String>>
-        get() = context.dataStore.data.map { preferences ->
-            preferences[FAVORITES].toPackageList().toSet()
+        get() = appContext.dataStore.data.map { preferences ->
+            decodeList(preferences[FAVORITES]).toSet()
         }
 
     val gameProfiles: Flow<Map<String, PerformanceProfile>>
-        get() = context.dataStore.data.map { preferences ->
-            preferences[GAME_PROFILES].toPackageMap().mapValues { entry ->
+        get() = appContext.dataStore.data.map { preferences ->
+            decodeMap(preferences[GAME_PROFILES]).mapValues { entry ->
                 runCatching { PerformanceProfile.valueOf(entry.value) }
                     .getOrDefault(PerformanceProfile.BALANCED)
             }
         }
 
+    val gameTuningConfigs: Flow<Map<String, GameTuningConfig>>
+        get() = appContext.dataStore.data.map { preferences ->
+            decodeMap(preferences[GAME_TUNING]).mapValues { entry ->
+                GameTuningConfig.fromJson(entry.value)
+            }
+        }
+
     val lastPlayed: Flow<Map<String, Long>>
-        get() = context.dataStore.data.map { preferences ->
-            preferences[LAST_PLAYED].toPackageMap().mapValues { entry ->
+        get() = appContext.dataStore.data.map { preferences ->
+            decodeMap(preferences[LAST_PLAYED]).mapValues { entry ->
                 entry.value.toLongOrNull() ?: 0L
             }
         }
 
     val logs: Flow<List<String>>
-        get() = context.dataStore.data.map { preferences ->
-            preferences[LOGS].toLogList()
+        get() = appContext.dataStore.data.map { preferences ->
+            decodeList(preferences[LOGS]).ifEmpty {
+                preferences[LOGS]?.lines()?.filter { it.isNotBlank() } ?: emptyList()
+            }
         }
 
     val fpsCounter: Flow<Boolean>
-        get() = context.dataStore.data.map { it[FPS_COUNTER] ?: true }
+        get() = appContext.dataStore.data.map { it[FPS_COUNTER] ?: true }
 
     val autoDetection: Flow<Boolean>
-        get() = context.dataStore.data.map { it[AUTO_DETECTION] ?: false }
+        get() = appContext.dataStore.data.map { it[AUTO_DETECTION] ?: false }
 
     val autoOverlay: Flow<Boolean>
-        get() = context.dataStore.data.map { it[AUTO_OVERLAY] ?: true }
+        get() = appContext.dataStore.data.map { it[AUTO_OVERLAY] ?: true }
 
-    suspend fun addApp(
-        packageName: String
-    ) {
-
-        context.dataStore.edit { preferences ->
-
-            val current =
-                preferences[LIBRARY_APPS]
-                    ?.split("|")
-                    ?.toMutableSet()
-                    ?: mutableSetOf()
-
+    suspend fun addApp(packageName: String) {
+        appContext.dataStore.edit { preferences ->
+            val current = decodeList(preferences[LIBRARY_APPS]).toMutableSet()
             current.add(packageName)
-
-            preferences[LIBRARY_APPS] =
-                current.joinToString("|")
+            preferences[LIBRARY_APPS] = encodeList(current)
         }
     }
 
-    suspend fun removeApp(
-        packageName: String
-    ) {
-
-        context.dataStore.edit { preferences ->
-
-            val current =
-                preferences[LIBRARY_APPS]
-                    ?.split("|")
-                    ?.toMutableSet()
-                    ?: mutableSetOf()
-
+    suspend fun removeApp(packageName: String) {
+        appContext.dataStore.edit { preferences ->
+            val current = decodeList(preferences[LIBRARY_APPS]).toMutableSet()
             current.remove(packageName)
+            preferences[LIBRARY_APPS] = encodeList(current)
 
-            preferences[LIBRARY_APPS] =
-                current.joinToString("|")
+            val favs = decodeList(preferences[FAVORITES]).filterNot { it == packageName }
+            preferences[FAVORITES] = encodeList(favs)
 
-            preferences[FAVORITES] =
-                preferences[FAVORITES].toPackageList()
-                    .filterNot { it == packageName }
-                    .joinToString("|")
+            val profiles = decodeMap(preferences[GAME_PROFILES]).filterKeys { it != packageName }
+            preferences[GAME_PROFILES] = encodeMap(profiles)
 
-            preferences[GAME_PROFILES] =
-                preferences[GAME_PROFILES].toPackageMap()
-                    .filterKeys { it != packageName }
-                    .toEncodedMap()
-
-            preferences[LAST_PLAYED] =
-                preferences[LAST_PLAYED].toPackageMap()
-                    .filterKeys { it != packageName }
-                    .toEncodedMap()
+            val played = decodeMap(preferences[LAST_PLAYED]).filterKeys { it != packageName }
+            preferences[LAST_PLAYED] = encodeMap(played)
         }
     }
 
     suspend fun toggleFavorite(packageName: String) {
-        context.dataStore.edit { preferences ->
-            val current = preferences[FAVORITES].toPackageList().toMutableSet()
+        appContext.dataStore.edit { preferences ->
+            val current = decodeList(preferences[FAVORITES]).toMutableSet()
             if (!current.add(packageName)) {
                 current.remove(packageName)
             }
-            preferences[FAVORITES] = current.joinToString("|")
+            preferences[FAVORITES] = encodeList(current)
         }
     }
 
     suspend fun setProfile(packageName: String, profile: PerformanceProfile) {
-        context.dataStore.edit { preferences ->
-            val current = preferences[GAME_PROFILES].toPackageMap().toMutableMap()
+        appContext.dataStore.edit { preferences ->
+            val current = decodeMap(preferences[GAME_PROFILES]).toMutableMap()
             current[packageName] = profile.name
-            preferences[GAME_PROFILES] = current.toEncodedMap()
+            preferences[GAME_PROFILES] = encodeMap(current)
+        }
+    }
+
+    suspend fun setGameTuning(packageName: String, config: GameTuningConfig) {
+        appContext.dataStore.edit { preferences ->
+            val current = decodeMap(preferences[GAME_TUNING]).toMutableMap()
+            current[packageName] = config.toJson()
+            preferences[GAME_TUNING] = encodeMap(current)
         }
     }
 
     suspend fun markPlayed(packageName: String) {
-        context.dataStore.edit { preferences ->
-            val current = preferences[LAST_PLAYED].toPackageMap().toMutableMap()
+        appContext.dataStore.edit { preferences ->
+            val current = decodeMap(preferences[LAST_PLAYED]).toMutableMap()
             current[packageName] = System.currentTimeMillis().toString()
-            preferences[LAST_PLAYED] = current.toEncodedMap()
+            preferences[LAST_PLAYED] = encodeMap(current)
         }
     }
 
     suspend fun setFpsCounter(enabled: Boolean) {
-        context.dataStore.edit { it[FPS_COUNTER] = enabled }
+        appContext.dataStore.edit { it[FPS_COUNTER] = enabled }
     }
 
     suspend fun setAutoDetection(enabled: Boolean) {
-        context.dataStore.edit { it[AUTO_DETECTION] = enabled }
+        appContext.dataStore.edit { it[AUTO_DETECTION] = enabled }
     }
 
     suspend fun setAutoOverlay(enabled: Boolean) {
-        context.dataStore.edit { it[AUTO_OVERLAY] = enabled }
+        appContext.dataStore.edit { it[AUTO_OVERLAY] = enabled }
     }
 
     suspend fun addLog(message: String) {
-        context.dataStore.edit { preferences ->
+        appContext.dataStore.edit { preferences ->
             val time = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
                 .format(java.util.Date())
-            val next = (listOf("$time  $message") + preferences[LOGS].toLogList()).take(80)
-            preferences[LOGS] = next.joinToString("\n")
+            val existing = decodeList(preferences[LOGS]).ifEmpty {
+                preferences[LOGS]?.lines()?.filter { it.isNotBlank() } ?: emptyList()
+            }
+            val next = (listOf("$time  $message") + existing).take(80)
+            preferences[LOGS] = encodeList(next)
         }
     }
 
     suspend fun clearLibrary() {
-
-        context.dataStore.edit { preferences ->
-
-            preferences.remove(
-                LIBRARY_APPS
-            )
+        appContext.dataStore.edit { preferences ->
+            preferences.remove(LIBRARY_APPS)
         }
     }
-
-    private fun String?.toPackageList(): List<String> =
-        this?.split("|")?.filter { it.isNotBlank() } ?: emptyList()
-
-    private fun String?.toLogList(): List<String> =
-        this?.lines()?.filter { it.isNotBlank() } ?: emptyList()
-
-    private fun String?.toPackageMap(): Map<String, String> =
-        toPackageList().mapNotNull { item ->
-            val separator = item.indexOf("=")
-            if (separator <= 0) {
-                null
-            } else {
-                item.substring(0, separator) to item.substring(separator + 1)
-            }
-        }.toMap()
-
-    private fun Map<String, String>.toEncodedMap(): String =
-        entries.joinToString("|") { "${it.key}=${it.value}" }
 }
