@@ -6,6 +6,12 @@ import com.spiderybook.tunerlucky.shizuku.ShizukuManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+enum class GamingDnsMode(val label: String, val hostname: String?) {
+    AUTO("Automático", null),
+    CLOUDFLARE("Cloudflare 1.1.1.1", "1dot1dot1dot1.cloudflare-dns.com"),
+    ADGUARD("AdGuard (Sin Ads)", "dns.adguard-dns.com")
+}
+
 class PerformanceManager {
 
     suspend fun applyProfile(profile: PerformanceProfile) = withContext(Dispatchers.IO) {
@@ -163,6 +169,37 @@ class PerformanceManager {
 
     suspend fun disableDoNotDisturb(): String =
         ShizukuManager.runCommandAsync("cmd notification set_dnd off")
+
+    /**
+     * One-tap Esports Competition Mode for Meizu Lucky 08 5G:
+     * 144Hz + Fixed Performance + WiFi Low Latency + DND + 0x Animations + Touch Boost + Cloudflare DNS.
+     */
+    suspend fun enableEsportsMode() = withContext(Dispatchers.IO) {
+        set144Hz()
+        enableBoost()
+        clearRam()
+        enableWifiGaming()
+        enableDoNotDisturb()
+        setHeadsUpEnabled(false)
+        setAnimationScale(0.0f)
+        setTouchSensitivityBoost(true)
+        setGamingDns(GamingDnsMode.CLOUDFLARE)
+    }
+
+    suspend fun setGamingDns(mode: GamingDnsMode): String = withContext(Dispatchers.IO) {
+        if (mode.hostname == null) {
+            ShizukuManager.runCommand("settings put global private_dns_mode opportunistic")
+        } else {
+            ShizukuManager.runCommand("settings put global private_dns_mode hostname")
+            ShizukuManager.runCommand("settings put global private_dns_specifier ${mode.hostname}")
+        }
+    }
+
+    suspend fun setTouchSensitivityBoost(enabled: Boolean): String =
+        ShizukuManager.runCommandAsync("settings put system pointer_speed ${if (enabled) 7 else 0}")
+
+    suspend fun setRotationLocked(locked: Boolean): String =
+        ShizukuManager.runCommandAsync("settings put system accelerometer_rotation ${if (locked) 0 else 1}")
 
     private suspend fun setHeadsUpEnabled(enabled: Boolean): String =
         ShizukuManager.runCommandAsync("settings put global heads_up_notifications_enabled ${if (enabled) 1 else 0}")

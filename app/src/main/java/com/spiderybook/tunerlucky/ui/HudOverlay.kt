@@ -69,7 +69,13 @@ fun HudOverlay(stats: StatsData) {
         
         if (config.showTmp) {
             HudSeparator()
-            HudMetric("TMP", stats.temperature, Color(0xFFFF375F))
+            val tempInt = stats.temperature.substringBefore(" ").toIntOrNull() ?: 0
+            val tempColor = when {
+                tempInt >= 44 -> Color(0xFFFF2E54) // Thermal alert
+                tempInt >= 39 -> Color(0xFFFFB000) // Warm
+                else -> Color(0xFF34C759)          // Optimal
+            }
+            HudMetric("TMP", stats.temperature, tempColor)
         }
     }
 }

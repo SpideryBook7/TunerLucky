@@ -113,6 +113,12 @@ internal fun SettingsTab(stats: StatsData, performanceManager: PerformanceManage
     val isDndActive = remember(stats) {
         notificationManager.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
     }
+    val isRotationLocked = remember(stats) {
+        Settings.System.getInt(context.contentResolver, Settings.System.ACCELEROMETER_ROTATION, 1) == 0
+    }
+    val isTouchBoosted = remember(stats) {
+        Settings.System.getInt(context.contentResolver, "pointer_speed", 0) >= 5
+    }
 
     Column(
         modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -163,6 +169,22 @@ internal fun SettingsTab(stats: StatsData, performanceManager: PerformanceManage
                 scope.launch {
                     if (enable) performanceManager.enableDoNotDisturb() else performanceManager.disableDoNotDisturb()
                 }
+            }
+        )
+
+        GameHubToggleRow(
+            title = "Bloquear Rotación",
+            checked = isRotationLocked,
+            onCheckedChange = { locked ->
+                scope.launch { performanceManager.setRotationLocked(locked) }
+            }
+        )
+
+        GameHubToggleRow(
+            title = "Respuesta Táctil Máxima",
+            checked = isTouchBoosted,
+            onCheckedChange = { boosted ->
+                scope.launch { performanceManager.setTouchSensitivityBoost(boosted) }
             }
         )
 
@@ -240,6 +262,13 @@ internal fun ProfilesTab(stats: StatsData, performanceManager: PerformanceManage
             icon = Icons.Default.Memory,
             isActive = activeProfile == PerformanceProfile.EXTREME,
             onClick = { scope.launch { performanceManager.applyProfile(PerformanceProfile.EXTREME) } }
+        )
+        GameHubActionRow(
+            title = "Modo Esports (Competición)",
+            subtitle = "144Hz + DNS 1.1.1.1 + Touch Boost + 0ms UI",
+            icon = Icons.Default.Speed,
+            isActive = false,
+            onClick = { scope.launch { performanceManager.enableEsportsMode() } }
         )
 
         Spacer(modifier = Modifier.height(16.dp))

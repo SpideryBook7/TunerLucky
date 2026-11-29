@@ -101,6 +101,7 @@ import com.spiderybook.tunerlucky.data.GameInfo
 import com.spiderybook.tunerlucky.data.GameTuningConfig
 import com.spiderybook.tunerlucky.data.PerformanceProfile
 import com.spiderybook.tunerlucky.data.StatsData
+import com.spiderybook.tunerlucky.domain.managers.GamingDnsMode
 import com.spiderybook.tunerlucky.domain.managers.PerformanceManager
 import com.spiderybook.tunerlucky.service.GameDetectionService
 import com.spiderybook.tunerlucky.service.OverlayService
@@ -1209,8 +1210,14 @@ private fun DashboardScreen(
             }
         }
 
-        // Section 3: Quick Tuning Actions
+        // Section 3: Quick Tuning Actions + Esports + Thermal Guard
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            QuickAction("ESPORTS", Icons.Default.Star, Modifier.weight(1f)) {
+                scope.launch {
+                    performanceManager.enableEsportsMode()
+                    log("Modo Esports activado (144Hz + DNS 1.1.1.1 + Touch Boost)")
+                }
+            }
             QuickAction("BOOST", Icons.Default.Speed, Modifier.weight(1f)) {
                 scope.launch {
                     performanceManager.enableBoost()
@@ -1227,6 +1234,44 @@ private fun DashboardScreen(
                 scope.launch {
                     performanceManager.clearRam()
                     log("RAM cleanup ejecutado")
+                }
+            }
+        }
+
+        // Section 3.5: Gaming DNS & Thermal Status
+        val tempInt = stats.temperature.substringBefore(" ").toIntOrNull() ?: 0
+        val thermalLabel = when {
+            tempInt >= 44 -> "ALERTA TÉRMICA (${stats.temperature})"
+            tempInt >= 39 -> "TEMPLADO (${stats.temperature})"
+            tempInt > 0 -> "ÓPTIMO (${stats.temperature})"
+            else -> "TÉRMICO N/A"
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(SurfaceCard)
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("DNS Privado Gaming & Térmico", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                Text("Estado térmico: $thermalLabel", color = TextSecondary, fontSize = 11.sp)
+            }
+            GamingDnsMode.entries.forEach { dnsMode ->
+                Button(
+                    onClick = {
+                        scope.launch {
+                            performanceManager.setGamingDns(dnsMode)
+                            log("DNS Gaming cambiado a ${dnsMode.label}")
+                        }
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = SurfacePrimary)
+                ) {
+                    Text(dnsMode.label, fontSize = 10.sp)
                 }
             }
         }
@@ -1304,11 +1349,29 @@ private fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var isPowerAssistantActive by remember { mutableStateOf(false) }
+    val roleManager = remember { context.getSystemService(android.app.role.RoleManager::class.java) }
+    var isPowerAssistantActive by remember {
+        mutableStateOf(
+            runCatching { roleManager?.isRoleHeld(android.app.role.RoleManager.ROLE_ASSISTANT) ?: false }
+                .getOrDefault(false)
+        )
+    }
+
+    val assistantRoleLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+    ) {
+        isPowerAssistantActive = runCatching {
+            roleManager?.isRoleHeld(android.app.role.RoleManager.ROLE_ASSISTANT) ?: false
+        }.getOrDefault(false)
+        if (isPowerAssistantActive) {
+            log("LuckyTuner asignado como Asistente Digital (Sin Shizuku)")
+        }
+    }
 
     LaunchedEffect(shizukuStatus) {
         if (shizukuStatus == "Connected") {
-            isPowerAssistantActive = performanceManager.isPowerButtonAssistantActive()
+            isPowerAssistantActive = performanceManager.isPowerButtonAssistantActive() ||
+                runCatching { roleManager?.isRoleHeld(android.app.role.RoleManager.ROLE_ASSISTANT) ?: false }.getOrDefault(false)
         }
     }
 
@@ -1372,23 +1435,45 @@ private fun SettingsScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
                         onClick = {
+                            val roleIntent = runCatching {
+                                roleManager?.createRequestRoleIntent(android.app.role.RoleManager.ROLE_ASSISTANT)
+                            }.getOrNull()
+                            if (roleIntent != null) {
+                                assistantRoleLauncher.launch(roleIntent)
+                            } else {
+                                try {
+                                    val intent = Intent(android.provider.Settings.ACTION_VOICE_INPUT_SETTINGS).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                    context.startActivity(intent)
+                                } catch (_: Exception) {}
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)
+                    ) {
+                        Text("Elegir sin Shizuku", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Button(
+                        onClick = {
                             scope.launch {
                                 val nextState = !isPowerAssistantActive
                                 performanceManager.setPowerButtonAssistant(nextState)
-                                isPowerAssistantActive = performanceManager.isPowerButtonAssistantActive()
+                                isPowerAssistantActive = performanceManager.isPowerButtonAssistantActive() ||
+                                    runCatching { roleManager?.isRoleHeld(android.app.role.RoleManager.ROLE_ASSISTANT) ?: false }.getOrDefault(false)
                                 log(
-                                    if (nextState) "Botón Power/AI asignado a LuckyTuner"
+                                    if (nextState) "Botón Power/AI asignado a LuckyTuner (Shizuku)"
                                     else "Botón Power/AI restaurado a Gemini"
                                 )
                             }
                         },
                         shape = RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (isPowerAssistantActive) Color(0xFF8B1E2E) else AccentBlue
+                            containerColor = if (isPowerAssistantActive) Color(0xFF8B1E2E) else AccentPurple
                         )
                     ) {
                         Text(
-                            if (isPowerAssistantActive) "Restaurar a Gemini" else "Usar LuckyTuner (Shizuku)",
+                            if (isPowerAssistantActive) "Restaurar Gemini" else "Auto (Shizuku)",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
                         )
@@ -1405,7 +1490,7 @@ private fun SettingsScreen(
                         shape = RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = SurfacePrimary)
                     ) {
-                        Text("Selector de Sistema", fontSize = 11.sp)
+                        Text("Ajustes Sistema", fontSize = 11.sp)
                     }
                 }
             }
